@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import (DENOMS, drawer_value, find_change, http_post, now_iso,
+from common import (DENOMS, drawer_value, find_change, http_get, http_post, now_iso,
                     open_db, sign_token, verify_token)
 
 DDL = """
@@ -89,6 +89,31 @@ CREATE TABLE IF NOT EXISTS outbox(
   status TEXT NOT NULL DEFAULT 'pending', -- pending / sent
   held INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+-- 寄售结款：会计批准时绑定申请号/寄售人/金额/本台，批准后断线也能本地付款。
+CREATE TABLE IF NOT EXISTS consign_payouts(
+  request_id TEXT PRIMARY KEY,
+  consignor_id TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  terminal_id TEXT NOT NULL,            -- 会计批准绑定的付款终端
+  status TEXT NOT NULL,                 -- approved / paid / cancelled
+  receipt_id TEXT,
+  drawer_id TEXT,
+  day TEXT,
+  paid_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- 与顾客退款完全分离的结款凭据：独立编号、独立币匣归属与实际付款日期。
+CREATE TABLE IF NOT EXISTS consign_payout_receipts(
+  receipt_id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL,
+  consignor_id TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  drawer_id TEXT NOT NULL,
+  combo_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 """
@@ -173,6 +198,10 @@ class Terminal:
                 self.enqueue("terminal_register", {"terminal_id": p["terminal_id"]})
                 self.enqueue("drawer_register", {
                     "terminal_id": p["terminal_id"], "drawer_id": did, "counts": counts})
+                if p.get("base_url"):
+                    self.meta_set("base_url", p["base_url"])
+                    self.enqueue("terminal_url", {"terminal_id": p["terminal_id"],
+                                                  "base_url": p["base_url"]})
                 self.flush_outbox()
             return 200, self.state_payload()
 
@@ -322,6 +351,171 @@ class Terminal:
                         "drawer_value": drawer_value(counts),
                         "offline": self._event_offline("refund_report", before)}
 
+    # ---------- 寄售结款：本台申请、本地付款、取消 ----------
+    def _payout_local(self, rid):
+        return self.db.execute("SELECT * FROM consign_payouts WHERE request_id=?",
+                               (rid,)).fetchone()
+
+    def _payout_out(self, row):
+        d = dict(row)
+        z = self.db.execute(
+            "SELECT receipt_id,amount,day,drawer_id,combo_json,created_at "
+            "FROM consign_payout_receipts WHERE request_id=?", (row["request_id"],)).fetchone()
+        d["payment_receipt"] = (None if not z else {
+            **dict(z), "combo": json.loads(z["combo_json"])})
+        return d
+
+    def _accounting_finance(self, cid):
+        """尽力从会计取寄售人当前金额视图；断线时返回本地可推断的空视图。"""
+        url = self.accounting_url()
+        if url:
+            st, body = http_get(url, f"/consignments?consignor_id={cid}", timeout=3)
+            if st == 200:
+                return body.get("finance")
+        return None
+
+    def apply_consign_payout(self, p):
+        """普通现金终端申请结款：由会计批准并占用寄售人可付余额。
+
+        会计批准即绑定本台；本台把批准结果落到本地后返回，之后会计断线也能付款。
+        同号重试（含批准后回包丢失重试）走会计幂等，拿回同一批准。
+        """
+        with self.lock:
+            rid, cid, amount = p["request_id"], p["consignor_id"], int(p["amount"])
+            local = self._payout_local(rid)
+            if local:
+                if (local["consignor_id"] != cid or local["amount"] != amount):
+                    return 409, {"error": "本台已有同号结款但内容不一致，拒绝",
+                                 "request_id": rid}
+                out = self._payout_out(local)
+                out["idempotent"] = True
+                out["query"] = self._accounting_finance(cid)
+                return 200, out
+            url = self.accounting_url()
+            if not url:
+                return 409, {"error": "本台未配置会计台，无法申请结款"}
+            status, body = http_post(url, "/consign/payouts", {
+                "request_id": rid, "consignor_id": cid, "amount": amount,
+                "terminal_id": self.meta_get("terminal_id")}, timeout=5)
+            if status is None:
+                return 503, {"error": "会计台不可达，无法批准（未占用余额），可稍后重试",
+                             "offline": True}
+            if status != 200:
+                return status, body
+            local = self._payout_local(rid)
+            if not local:
+                if body.get("terminal_id") != self.meta_get("terminal_id"):
+                    return 409, {"error": "会计批准绑定的付款终端不是本台，拒绝受理"}
+                self.db.execute(
+                    "INSERT INTO consign_payouts(request_id,consignor_id,amount,terminal_id,"
+                    "status,created_at,updated_at) VALUES(?,?,?,?,'approved',?,?)",
+                    (rid, cid, amount, self.meta_get("terminal_id"), now_iso(), now_iso()))
+            row = self._payout_local(rid)
+            return 200, {**self._payout_out(row),
+                         "query": body.get("query"),
+                         "note": "会计已批准并占用该寄售人可付余额；会计断线仍可本台付款"}
+
+    def pay_consign_payout(self, rid):
+        """按原币匣面额与最低找零储备实际付款，独立凭据，不占顾客每日退款额度。"""
+        with self.lock:
+            row = self._payout_local(rid)
+            if not row:
+                return 404, {"error": f"本台无此批准授权 {rid}"}
+            if row["status"] == "cancelled":
+                return 409, {"error": "该授权已取消，永久不能再付款", "status": "cancelled"}
+            if row["status"] == "paid":
+                return 200, {**self._payout_out(row), "note": "重复付款请求，幂等返回"}
+            if self.meta_get("state") != "accepting":
+                return 409, {"error": "终端未处于受理状态，不能付款"}
+            drawer = self.active_drawer()
+            if not drawer:
+                return 409, {"error": "本机没有活动币匣，无法支付结款"}
+            amount = row["amount"]
+            combo = find_change(amount, drawer["counts"], drawer["reserves"])
+            if combo is None:
+                return 409, {"error": f"币匣无法在保持最低找零储备下凑出 {amount} 元，"
+                                      "可稍后继续或由会计取消", "requested": amount}
+            counts = dict(drawer["counts"])
+            for d, n in combo.items():
+                counts[d] -= n
+            ts = now_iso()
+            day = self.meta_get("business_day")
+            seq = self.next_seq("consign_payout")
+            prc = f"PC{self.meta_get('terminal_id')}-{seq}"
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.save_counts(drawer["drawer_id"], counts)
+                self.db.execute(
+                    "INSERT INTO consign_payout_receipts(receipt_id,request_id,consignor_id,"
+                    "amount,day,drawer_id,combo_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (prc, rid, row["consignor_id"], amount, day, drawer["drawer_id"],
+                     json.dumps(combo), ts))
+                self.db.execute(
+                    "UPDATE consign_payouts SET status='paid',receipt_id=?,drawer_id=?,day=?,"
+                    "paid_at=?,updated_at=? WHERE request_id=?",
+                    (prc, drawer["drawer_id"], day, ts, ts, rid))
+                self.enqueue("consign_payout_receipt", {
+                    "request_id": rid, "consignor_id": row["consignor_id"],
+                    "amount": amount, "terminal_id": self.meta_get("terminal_id"),
+                    "receipt_id": prc, "drawer_id": drawer["drawer_id"],
+                    "day": day, "paid_at": ts})
+                self.log_event(drawer["drawer_id"], "consign_payout",
+                               {"request_id": rid, "receipt_id": prc, "amount": amount,
+                                "combo": combo})
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            self.flush_outbox()
+            reported = self.db.execute(
+                "SELECT COUNT(*) c FROM outbox WHERE status='pending' "
+                "AND event_type='consign_payout_receipt' AND "
+                "json_extract(payload_json,'$.request_id')=? ", (rid,)).fetchone()["c"]
+            out = self._payout_out(self._payout_local(rid))
+            out["drawer_value"] = drawer_value(counts)
+            out["reported"] = reported == 0
+            return 200, out
+
+    def cancel_consign_payout(self, rid):
+        """会计取消（指定终端生效）：付过则拒；未付则本地作废，原授权永久失效。"""
+        with self.lock:
+            row = self._payout_local(rid)
+            if not row:
+                return 404, {"error": f"本台无此结款授权 {rid}"}
+            if row["status"] == "paid":
+                z = self._payout_out(row)["payment_receipt"]
+                return 409, {"error": "付款已完成，取消无效（以实际先发生的付款为准）",
+                             "status": "paid", **(z or {})}
+            if row["status"] == "cancelled":
+                return 200, {**self._payout_out(row), "note": "已取消，幂等"}
+            ts = now_iso()
+            self.db.execute(
+                "UPDATE consign_payouts SET status='cancelled',updated_at=? "
+                "WHERE request_id=? AND status='approved'", (ts, rid))
+            self.enqueue("consign_payout_cancel", {
+                "request_id": rid, "terminal_id": self.meta_get("terminal_id"),
+                "cancelled_at": ts})
+            # 不在此同步 flush：会计可能正阻塞等待本请求的取消结果，
+            # 由此回连会计会造成互等；取消结果下次 sync/flush 时补报即可。
+            return 200, {**self._payout_out(self._payout_local(rid)), "status": "cancelled"}
+
+    def consign_payouts_list(self, consignor_id=None):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM consign_payouts "
+                + ("WHERE consignor_id=? " if consignor_id else "")
+                + "ORDER BY created_at,request_id",
+                ((consignor_id,) if consignor_id else ())).fetchall()
+            return 200, {"terminal_id": self.meta_get("terminal_id"),
+                         "payouts": [self._payout_out(r) for r in rows]}
+
+    def consign_payout_get(self, rid):
+        with self.lock:
+            row = self._payout_local(rid)
+            if not row:
+                return 404, {"error": f"本台无此结款申请 {rid}"}
+            return 200, self._payout_out(row)
+
     # ---------- 币匣交接 ----------
     def seal(self, p):
         with self.lock:
@@ -411,6 +605,10 @@ class Terminal:
                 "handoff_id": hid, "drawer_id": did, "source": p["source_terminal"],
                 "target": fields["target"], "qty_total": p["qty_total"],
                 "counts": counts, "token": p["token"]})
+            base = self.meta_get("base_url")
+            if base:
+                self.enqueue("terminal_url", {"terminal_id": fields["target"],
+                                              "base_url": base})
             self.flush_outbox()
             status = self._handoff_acct_status(hid)
             return 200, {"handoff_id": hid, "drawer_id": did,
@@ -426,6 +624,10 @@ class Terminal:
             "refund_report": ("/reports/refunds", "refund_report"),
             "handoff_declare": ("/handoffs/declare", "handoff_declare"),
             "handoff_confirm": ("/handoffs/confirm", "handoff_confirm"),
+            "terminal_url": ("/terminals/url", "terminal_url"),
+            "consign_payout_receipt": ("/consign/payouts/report", "consign_payout_receipt"),
+            "consign_payout_cancel": ("/consign/payouts/cancel_result",
+                                      "consign_payout_cancel"),
         }[event_type]
 
     def flush_outbox(self):
@@ -457,6 +659,20 @@ class Terminal:
                 elif row["event_type"] == "handoff_confirm":
                     self.db.execute("UPDATE handoffs SET accounting_status='confirmed' "
                                     "WHERE handoff_id=?", (payload["handoff_id"],))
+                elif row["event_type"] == "consign_payout_receipt":
+                    if status == 200:
+                        aid = payload["request_id"]
+                        self.db.execute(
+                            "UPDATE consign_payouts SET status='paid',receipt_id=?,"
+                            "drawer_id=?,day=?,paid_at=?,updated_at=? "
+                            "WHERE request_id=? AND status<>'cancelled'",
+                            (payload["receipt_id"], payload["drawer_id"],
+                             payload.get("day"), payload.get("paid_at"), now_iso(), aid))
+                elif row["event_type"] == "consign_payout_cancel":
+                    if status == 200:
+                        self.db.execute(
+                            "UPDATE consign_payouts SET status='cancelled',updated_at=? "
+                            "WHERE request_id=?", (now_iso(), payload["request_id"]))
             else:
                 all_ok = False
         return all_ok
@@ -566,15 +782,23 @@ class Terminal:
             (day,)).fetchone()
         pending = self.db.execute(
             "SELECT COUNT(*) c FROM outbox WHERE status='pending'").fetchone()["c"]
+        consign = self.db.execute(
+            "SELECT COALESCE(SUM(CASE WHEN status='paid' THEN amount ELSE 0 END),0) paid, "
+            "COALESCE(SUM(CASE WHEN status='approved' THEN amount ELSE 0 END),0) approved, "
+            "COALESCE(SUM(CASE WHEN status='cancelled' THEN amount ELSE 0 END),0) cancelled "
+            "FROM consign_payouts").fetchone()
         return {
             "terminal_id": self.meta_get("terminal_id"),
             "state": self.meta_get("state"),
             "business_day": day,
+            "base_url": self.meta_get("base_url"),
             "active_drawer": None if not drawer else {
                 "drawer_id": drawer["drawer_id"], "counts": drawer["counts"],
                 "reserves": drawer["reserves"], "value": drawer_value(drawer["counts"])},
             "today": {"sales_net": today["sales"], "receipts": today["n"],
                       "refunds": refunds["amt"], "refund_count": refunds["n"]},
+            "consign_payouts": {"paid": consign["paid"], "approved_open": consign["approved"],
+                               "cancelled": consign["cancelled"]},
             "caps": self.caps_payload(),
             "outbox_pending": pending,
         }
@@ -653,6 +877,18 @@ class Handler(BaseHTTPRequestHandler):
                 with t.lock:
                     st, body = t.drawers_list()
                 self._send(st, body)
+            elif self.path.startswith("/consign/payouts"):
+                from urllib.parse import parse_qs, urlparse
+                q = parse_qs(urlparse(self.path).query)
+                with t.lock:
+                    if self.path.endswith("/payouts") or self.path.startswith("/consign/payouts?"):
+                        st, body = t.consign_payouts_list(q.get("consignor_id", [None])[0])
+                    elif "/payouts/" in self.path:
+                        rid = self.path.split("/payouts/")[1].split("?")[0]
+                        st, body = t.consign_payout_get(rid)
+                    else:
+                        st, body = 404, {"error": "unknown path"}
+                self._send(st, body)
             else:
                 self._send(404, {"error": "unknown path"})
         except Exception as e:  # noqa: BLE001
@@ -674,8 +910,25 @@ class Handler(BaseHTTPRequestHandler):
             "/day/end": t.end_day,
             "/admin/hold": t.admin_hold,
             "/admin/recover-late": t.admin_recover_late,
+            "/consign/payouts/apply": t.apply_consign_payout,
         }
         fn = routes.get(self.path)
+        try:
+            if self.path.startswith("/consign/payouts/") and self.path.endswith("/pay"):
+                rid = self.path.split("/consign/payouts/")[1][:-len("/pay")]
+                with t.lock:
+                    st, body = t.pay_consign_payout(rid)
+                self._send(st, body)
+                return
+            if self.path.startswith("/consign/payouts/") and self.path.endswith("/cancel"):
+                rid = self.path.split("/consign/payouts/")[1][:-len("/cancel")]
+                with t.lock:
+                    st, body = t.cancel_consign_payout(rid)
+                self._send(st, body)
+                return
+        except Exception as e:  # noqa: BLE001
+            self._send(500, {"error": str(e)})
+            return
         if not fn:
             self._send(404, {"error": "unknown path"})
             return

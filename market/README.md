@@ -14,6 +14,7 @@
 | `counter.py` | 合单柜台（独立进程 + 独立 SQLite + 现金币匣）：跨摊下单、收款出票、停领退款 |
 | `demo.py` | 两台终端 + 一台会计台的完整场景编排，含 45 项断言 |
 | `demo_orders.py` | 合单柜台 + 三摊位完整场景编排，含 74 项断言 |
+| `demo_consignment.py` | 寄售批次/结款 + 多摊多终端场景编排，含 67 项断言 |
 | `run/` | 运行时生成的 SQLite 与日志（每次演示自动清空重建） |
 
 ## 运行
@@ -21,6 +22,7 @@
 ```bash
 python3 -I demo.py            # 终端 + 会计台原场景
 python3 -I demo_orders.py     # 合单柜台 + 多摊位新业务
+python3 -I demo_consignment.py # 寄售结款：多摊、多终端、断网与取消
 ```
 
 单独启动进程：
@@ -139,3 +141,58 @@ python3 -I stall.py      --port 8103 --db run/s3.db
 摊位：`/reservations` `/reservations/{id}/release` `/collect`
 `/orders/{id}/stop` `/walkin/sales` `/admin/init` `/admin/products`
 `/admin/hold` `/sync/flush` `/state` `/products` `/orders` `GET /orders/{id}`
+
+## 寄售结款（摊位批次台账 + 会计台 + 普通现金终端）
+
+每摊仍是独立进程 + 独立 SQLite；会计台见到的寄售应收，只来自摊位**实际出货**的
+事件回报；结款授权由会计占用寄售人可付余额，实际现金仍由普通终端的币匣支付。
+
+### 1. 批次台账：寄售货与摊位自有货共用一份实物库存
+- 摊位 `POST /admin/consign` 登记批次：`product_id` `consignor_id` `qty`
+  `settle_unit`（每实际卖出一件应付给寄售人的整数元）。同一商品可有多批、多寄售人。
+- 批次表不变量：`Σ(qty_in - qty_sold - qty_reclaimed) == products.stock`；
+  商品初始库存自动登记为摊位自有批次 `consignor_id=STALL`（不产生货款）。
+- 旧商品配置入口 `POST /admin/products` 在商品已有寄售批次时**只改名称与零售价**，
+  不改实物与归属；无寄售批次时才按自有批次增减。
+- 实际出货（`/walkin/sales` 与 `/collect`）按入库先后（同序按批次号）逐批消耗，
+  返回 `batch_usage`；批次结款单价是登记时的快照，后续零售价变化不影响它。
+- 预留只冻结可售量，不扣实物、不消耗批次、不产生寄售款；停领只释放预留，同样不产生。
+- 寄售人携 `request_id` 领回本人指定批次尚未交货部分（`POST /admin/reclaim`），
+  取别人批次 403，数量超未交货部分 409；领回后商品实物必须仍 ≥ 全部有效预留，否则 409；
+  同号重试幂等、同号改内容 409。
+- `GET /consignments[?consignor_id=]` 按寄售人给出各批入库/已售/领回/尚存/应付；
+  `GET /reports/consign_sales/pending` 列出尚未报到会计的寄售出货事件。
+
+### 2. 会计台计应付：事件幂等，重复/乱序/断线补报/重启都不多计不漏计
+- 摊位每笔出货先写本地 `outbox`（`consign_sale_report`），再尝试
+  `POST /reports/consign_sales`；会计以 `event_id+批次号` 为主键，重复补报 `applied=0`。
+- 会计 `POST /consign/stalls/sync`（另有后台循环）拉取各摊 `GET /consignments`，
+  存进快照；同时主动索取各摊 `pending` 的寄售出货事件补记，避免摊位回报丢失。
+- `GET /consignments` 返回 `stalls[].sync_status`（`synced` / `unreachable` / `unknown`）
+  与滞后说明，并给出 `finance`：`known_payable`（已知应付）、`paid`（已付）、
+  `occupied`（已批准或取消待生效占用）、`available = known - paid - occupied`。
+
+### 3. 结款：申请 -> 会计批准占用 -> 指定终端付款 / 取消
+- 任意普通现金终端 `POST /consign/payouts/apply`（`request_id` `consignor_id`
+  `amount`）：会计批准并把 `request_id` 绑定到申请终端，同时占用该人可付余额；
+  同号同内容重试返回同一批准，同号改内容 409；余额不足 409，已占用部分不能被另一台再批。
+- 终端把批准落到本地 SQLite，因此**批准后会计断线仍可** `POST /consign/payouts/{id}/pay`：
+  沿用该台活动币匣、`find_change` 最低找零储备；凑不出则一分不付、授权与占用保留，
+  可稍后再付或由会计取消。付款生成独立凭据 `PC{terminal}-{seq}`，记录实际付款日期与币匣，
+  不占顾客每日退款额度、不计入顾客退款。
+- 会计 `POST /consign/payouts/cancel`：把申请置 `cancel_pending`（**继续占用**）并请在
+  指定终端作废；终端未生效前余额仍被占用，另一台不能领走。终端生效后授权永久失效，
+  余额释放，可另台申请。
+- 以实际先发生者为准：付款已完成则即使取消/回报迟到也算已付（`paid_first`）；
+  取消先在指定终端生效则迟到的付款回报被拒（409）。会计停机期间终端的付款/取消结果
+  留在 outbox，恢复后补报；后台循环也会重试未生效的取消。
+- `GET /payouts?request_id=` 或 `GET /payouts?consignor_id=` 查申请、结果与当前金额视图；
+  终端 `GET /consign/payouts[?consignor_id=]`、`GET /consign/payouts/{id}` 查本地授权与凭据。
+
+摊位新增：`/admin/consign`（登记批次，另可给零售价）、`/admin/reclaim`、
+`GET /consignments[?consignor_id=]`、`GET /reports/consign_sales/pending`；
+会计新增：`/stalls/register` `/terminals/url` `/reports/consign_sales`
+`/consign/stalls/sync` `/consign/payouts` `/consign/payouts/cancel`
+`/consign/payouts/report` `/consign/payouts/cancel_result` `GET /consignments` `GET /payouts`；
+终端新增：`/consign/payouts/apply` `POST /consign/payouts/{id}/pay`
+`POST /consign/payouts/{id}/cancel` `GET /consign/payouts[/{id}]`。

@@ -233,12 +233,18 @@ class Counter:
     def register_stalls(self, p):
         with self.lock:
             out = []
+            acct = self.accounting_url()
             for s in p["stalls"]:
                 self.db.execute(
                     "INSERT INTO stalls(stall_id,base_url,created_at) VALUES(?,?,?) "
                     "ON CONFLICT(stall_id) DO UPDATE SET base_url=excluded.base_url",
                     (s["stall_id"], s["base_url"], now_iso()))
                 out.append(s["stall_id"])
+                # 会计台也要知道摊位地址，才能拉取寄售批次并识别断线摊位。
+                if acct:
+                    http_post(acct, "/stalls/register",
+                              {"stall_id": s["stall_id"], "base_url": s["base_url"]},
+                              timeout=3)
             return 200, {"stalls": out}
 
     def open_day(self, p):

@@ -1,0 +1,2 @@
+stall on http://127.0.0.1:8102 db=/workspace/market/run/s2.db
+stall on http://127.0.0.1:8102 db=/workspace/market/run/s2.db
