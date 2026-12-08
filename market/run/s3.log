@@ -1,3 +1,2 @@
 stall on http://127.0.0.1:8103 db=/workspace/market/run/s3.db
 stall on http://127.0.0.1:8103 db=/workspace/market/run/s3.db
-stall on http://127.0.0.1:8103 db=/workspace/market/run/s3.db

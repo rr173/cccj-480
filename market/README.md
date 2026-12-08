@@ -10,11 +10,13 @@
 | `common.py` | 面额定义、SQLite 连接、带储备约束的找零 DFS、HTTP 客户端、HMAC 令牌 |
 | `terminal.py` | 现金教学终端（独立进程 + 独立 SQLite） |
 | `accounting.py` | 会计台（独立进程 + 独立 SQLite） |
-| `stall.py` | 市集摊位（独立进程 + 独立 SQLite）：商品/单价/库存、预留、凭据提货、停领 |
+| `stall.py` | 市集摊位（独立进程 + 独立 SQLite）：商品/单价/库存、预留、凭据提货、停领、寄售批次、交换留件与凭据交付 |
 | `counter.py` | 合单柜台（独立进程 + 独立 SQLite + 现金币匣）：跨摊下单、收款出票、停领退款 |
+| `exchange.py` | 寄售物品交换撮合服务（独立进程 + 独立 SQLite）：报名、封盘撮合、确认、凭据签发与交付回报 |
 | `demo.py` | 两台终端 + 一台会计台的完整场景编排，含 45 项断言 |
 | `demo_orders.py` | 合单柜台 + 三摊位完整场景编排，含 74 项断言 |
 | `demo_consignment.py` | 寄售批次/结款 + 多摊多终端场景编排，含 67 项断言 |
+| `demo_exchange.py` | 寄售物品交换：多摊位报名/撮合/确认/交付场景编排，含 72 项断言 |
 | `run/` | 运行时生成的 SQLite 与日志（每次演示自动清空重建） |
 
 ## 运行
@@ -23,6 +25,7 @@
 python3 -I demo.py            # 终端 + 会计台原场景
 python3 -I demo_orders.py     # 合单柜台 + 多摊位新业务
 python3 -I demo_consignment.py # 寄售结款：多摊、多终端、断网与取消
+python3 -I demo_exchange.py   # 寄售物品交换：报名、撮合、确认、断网领取
 ```
 
 单独启动进程：
@@ -35,6 +38,7 @@ python3 -I counter.py    --port 8100 --db run/counter.db
 python3 -I stall.py      --port 8101 --db run/s1.db
 python3 -I stall.py      --port 8102 --db run/s2.db
 python3 -I stall.py      --port 8103 --db run/s3.db
+python3 -I exchange.py   --port 8110 --db run/exchange.db
 ```
 
 ## 关键规则的落地方式
@@ -150,8 +154,9 @@ python3 -I stall.py      --port 8103 --db run/s3.db
 ### 1. 批次台账：寄售货与摊位自有货共用一份实物库存
 - 摊位 `POST /admin/consign` 登记批次：`product_id` `consignor_id` `qty`
   `settle_unit`（每实际卖出一件应付给寄售人的整数元）。同一商品可有多批、多寄售人。
-- 批次表不变量：`Σ(qty_in - qty_sold - qty_reclaimed) == products.stock`；
+- 批次表不变量：`Σ(qty_in - qty_sold - qty_reclaimed - qty_exchanged) == products.stock`；
   商品初始库存自动登记为摊位自有批次 `consignor_id=STALL`（不产生货款）。
+  `qty_exchanged` 记录经物品交换交付离摊的件数（不收货款、不计寄售应付）。
 - 旧商品配置入口 `POST /admin/products` 在商品已有寄售批次时**只改名称与零售价**，
   不改实物与归属；无寄售批次时才按自有批次增减。
 - 实际出货（`/walkin/sales` 与 `/collect`）按入库先后（同序按批次号）逐批消耗，
@@ -196,3 +201,99 @@ python3 -I stall.py      --port 8103 --db run/s3.db
 `/consign/payouts/report` `/consign/payouts/cancel_result` `GET /consignments` `GET /payouts`；
 终端新增：`/consign/payouts/apply` `POST /consign/payouts/{id}/pay`
 `POST /consign/payouts/{id}/cancel` `GET /consign/payouts[/{id}]`。
+
+## 寄售物品交换（撮合服务 + 摊位留件 + 凭据交付）
+
+`exchange.py` 是独立进程、独立 SQLite 的**撮合服务**；实物始终留在原摊位保管和
+发放，摊位只认撮合服务签发的 HMAC 领取凭据。一轮交换：报名 → 封盘撮合 → 确认 →
+交付。交换全程不收款，不产生寄售应付或消费者退款。
+
+### 1. 报名：先留住实物，结果不明可查回
+- `POST /rounds` 开一轮（`round_id`、`max_residents`，默认最多 12 位居民；同号同
+  内容重试幂等，同号改内容 409）。
+- `POST /rounds/{rid}/entries` 报名：`entry_id`（报名号）、`resident_id`、
+  `stall_id`、`batch_id`、`wishlist`（愿收的其他报名号）。每个报名号指向本人
+  寄售批次中的**一件**实物；每人至多两件备选；同号重试返回原结果。
+- 报名成功的前提：摊位 `POST /exchange/holds` 当场留住该件——批次须为本人寄售、
+  批次可留件数 ≥1，且留住后 `实物 - 在留交换件 ≥ 有效预留`（普通库存仍足以兑现
+  已有预留）。摊位当场拒绝（403 别人批次 / 409 件数不足）则报名不成立，但落库
+  为 `invalid` 可查回原因。
+- 摊位不可达时报名处于 `hold_status=unknown`：`GET /entries/{id}` 可查回，
+  `POST /entries/{id}/sync` 立即重试，后台循环也会重试；**封盘前必须全部查清**，
+  否则 `POST /rounds/{rid}/close` 返回 409 并列出未查清的报名号。
+- 封盘前可 `POST /entries/{id}/wishlist` 修改愿收清单、`POST /entries/{id}/withdraw`
+  撤回（撤回即释放留件）。愿收清单不能含本人报名号；指向尚未存在的报名号先放行，
+  撮合时只认有效报名。
+- 已留作交换的件数**不可**用于散客购买（`/walkin/sales` 409）、合单预留
+  （`/reservations` 409）与提货，也不可经原领回入口取出（`/admin/reclaim` 按
+  `未交货 - 在留交换` 计可领回量）；其他货照常出货，批次消耗仍按入库先后，
+  只消耗各批次可用于普通销售的部分（自动跳过在留件）。
+
+### 2. 撮合：最多人数优先，人数相同取字典序最小
+- 封盘后用有效报名（`active` 且已留住）组成互不重叠的两人互换或三人首尾相接；
+  每位居民至多参与一组、只交出一件备选；每人收到的报名号必须在其交出物品的
+  愿收清单内。
+- 目标：参加的居民人数最多。人数相同时，把方案列为按居民编号排序的
+  `（居民编号、交出报名号、收到报名号）` 列表，取字典序最小者（演示中 R07/R08
+  竞争茶具、R10/R11 竞争果酱，均按此裁定）。
+- 撮合结果写入 `groups`（待确认），重复封盘幂等返回原结果。
+
+### 3. 确认：全员确认才成交；拒绝则作废重配
+- 居民 `GET /rounds/{rid}/residents/{me}` 查询自己拟交/拟收的物品（含商品、批次、
+  摊位、对方居民），然后 `POST /groups/{gid}/decide`（`decision: confirm/reject`）。
+  决定一旦作出即锁定，同决定重试幂等。
+- 一组**全员确认**才成交：固定每件物品的领取人与原摊位，签发 HMAC 领取凭据
+  （`vouchers`，居民视图可见）；成员未用的备选立即释放回普通寄售库存。
+- 有人拒绝：该组作废，拒绝者退出本轮（其全部报名释放），其他成员的交出报名与
+  原来没匹配上的居民重新参与撮合；其他仍待确认的组及已成交的组保持原样，
+  **作废安排上的确认不转入新安排**（须对新组重新确认）。
+- 一轮没有待确认的组、余下也配不出新组时结束（`finished`）：落选物品的留件
+  全部释放回原批次普通寄售库存。
+
+### 4. 交付：凭据断网可领，每件只发一次
+- 居民持凭据到**原摊位** `POST /exchange/deliver`（字段即凭据内容 + `token`）：
+  摊位本地 HMAC 验签即可交付，**撮合服务断网也能领**；摊位尚未收到成交通知时
+  凭据同样有效（交付后通知补送到达按同内容幂等收下）。
+- 每件物品只发给凭据指定的居民一次：重复领取幂等返回原结果不重复出货；伪造
+  凭据 403；实物已释放（旧安排/落选）409；实物已另行配给其他领取人/安排 409。
+- 交付只记 `qty_exchanged` 与 `exchange_deliveries` 事件，**不产生寄售应付**；
+  交付回报先入摊位 outbox，恢复后 `POST /reports/exchange_delivery` 补报，
+  事件号幂等（`applied=0` 表示重复）。部分成员晚来、摊位重启、回报迟到都不
+  影响其他人已成交的领取权。
+- 查询四状态区分：摊位 `GET /exchange/holds`（`held` 仍在保管 / `won` 已成交
+  待领 / `delivered` 已交付 / `released` 已释放），撮合服务条目镜像同一状态。
+
+### 调用顺序速查（演示同款）
+
+```bash
+# 启动（另起会计台/柜台/三摊位，略）后：
+python3 -I exchange.py --port 8110 --db run/exchange.db
+curl -XPOST :8110/admin/init -d '{"service_id":"X1","stalls":[
+  {"stall_id":"S1","base_url":"http://127.0.0.1:8101"}, ...]}'
+# 各摊位 /admin/init 带上 "exchange_url":"http://127.0.0.1:8110"
+
+curl -XPOST :8110/rounds -d '{"round_id":"RD1","max_residents":12}'
+curl -XPOST :8110/rounds/RD1/entries -d '{"entry_id":"E01","resident_id":"R01",
+  "stall_id":"S1","batch_id":"BS1-0002","wishlist":["E03"]}'   # 报名（留住实物）
+curl -XPOST :8110/entries/E03/wishlist -d '{"wishlist":["E01"]}' # 封盘前改愿收
+curl -XPOST :8110/entries/E24/withdraw                          # 封盘前撤回
+curl -XPOST :8110/entries/E05/sync                              # 查清在办报名
+curl -XPOST :8110/rounds/RD1/close                              # 封盘并撮合
+curl :8110/rounds/RD1/residents/R03                             # 居民查拟交/拟收
+curl -XPOST :8110/groups/RD1-G02/decide -d '{"resident_id":"R03","decision":"confirm"}'
+# 成交后居民视图里取 vouchers[].token，到原摊位：
+curl -XPOST :8102/exchange/deliver -d '{"round_id":"RD1","group_id":"RD1-G02",
+  "entry_id":"E07","recipient_id":"R05","stall_id":"S2",
+  "batch_id":"BS2-0002","product_id":"bread","token":"<凭据token>"}'
+```
+
+撮合服务：`/admin/init` `/admin/stalls` `/admin/hold` `/rounds`
+`GET /rounds` `GET /rounds/{id}` `/rounds/{id}/entries` `/rounds/{id}/close`
+`GET /rounds/{id}/entries[?resident_id=]` `GET /rounds/{id}/residents/{who}`
+`/entries/{id}/wishlist` `/entries/{id}/withdraw` `/entries/{id}/sync`
+`GET /entries/{id}` `/groups/{id}/decide` `GET /groups/{id}` `GET /vouchers/{id}`
+`/reports/exchange_delivery` `/sync/flush` `GET /state`
+
+摊位新增：`/exchange/holds`（报名留件）、`GET /exchange/holds[/{id}]`、
+`/exchange/holds/{id}/release`、`/exchange/holds/{id}/won`、`/exchange/deliver`、
+`GET /exchange/deliveries`；`/admin/init` 增收 `exchange_url`。

@@ -10,7 +10,12 @@
   * 现场散客出货同样不得动用已为订单留出的库存；
   * 寄售批次台账：同一商品可分多批登记寄售人、入库数量与每件结款单价；寄售货与
     摊位自有货同进一份实物库存，实际出货（现场或合单提货）按入库先后（同序按
-    批次号）逐批消耗；仅实际出货才产生寄售应收，预留与停领都不产生货款。
+    批次号）逐批消耗；仅实际出货才产生寄售应收，预留与停领都不产生货款；
+  * 寄售物品交换：撮合服务按报名号在本摊留住批次中的一件实物（exchange hold）。
+    已留件数不参与散客出货、合单预留与提货，也不能经原领回入口取出；普通出货
+    仍按入库顺序消耗各批次中可用于普通销售的部分。成交后凭撮合服务的 HMAC
+    领取凭据在本摊本地验签交付（撮合服务断网也可领取），每件只发给指定居民
+    一次；交换交付不计寄售应付、不收货款。留住/成交待领/已交付/已释放均可查。
 """
 from __future__ import annotations
 
@@ -24,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import http_post, now_iso, open_db, verify_token
+from common import http_post, now_iso, open_db, sign_token, verify_token
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta(
@@ -38,7 +43,8 @@ CREATE TABLE IF NOT EXISTS products(
   stock INTEGER NOT NULL            -- 实物库存（含已预留尚未提走的部分）
 );
 -- 寄售/自有实物批次。自有批次 consignor_id='STALL'、settle_unit=0，不产生货款。
--- 不变量：sum(qty_in - qty_sold - qty_reclaimed) == products.stock。
+-- 不变量：sum(qty_in - qty_sold - qty_reclaimed - qty_exchanged) == products.stock。
+-- qty_exchanged 记录经交换交付离摊的件数（不收货款、不产生寄售应付）。
 CREATE TABLE IF NOT EXISTS batches(
   batch_id TEXT PRIMARY KEY,
   product_id TEXT NOT NULL,
@@ -46,6 +52,7 @@ CREATE TABLE IF NOT EXISTS batches(
   qty_in INTEGER NOT NULL,
   qty_sold INTEGER NOT NULL DEFAULT 0,
   qty_reclaimed INTEGER NOT NULL DEFAULT 0,
+  qty_exchanged INTEGER NOT NULL DEFAULT 0,
   settle_unit INTEGER NOT NULL DEFAULT 0,
   seq INTEGER NOT NULL,             -- 入库先后；同序再按 batch_id
   created_at TEXT NOT NULL
@@ -101,6 +108,27 @@ CREATE TABLE IF NOT EXISTS outbox(
   attempts INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+-- 交换报名留件：每个报名号（hold_id）锁定批次中的一件实物。
+-- status: held(仍在保管) / won(已成交待领) / delivered(已交付) / released(已释放)。
+CREATE TABLE IF NOT EXISTS exchange_holds(
+  hold_id TEXT PRIMARY KEY,         -- = 撮合服务的报名号
+  round_id TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  resident_id TEXT NOT NULL,        -- 交出方（须为该批次寄售人）
+  recipient_id TEXT,                -- 成交后固定的领取人
+  group_id TEXT,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exchange_deliveries(
+  event_id TEXT PRIMARY KEY,
+  hold_id TEXT NOT NULL,
+  recipient_id TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 # 预留行的终态/活跃态。
@@ -111,7 +139,16 @@ class Stall:
     def __init__(self, db_path: str):
         self.db = open_db(db_path)
         self.db.executescript(DDL)
+        self._migrate()
         self.lock = threading.RLock()
+
+    def _migrate(self):
+        """兼容老库：batches 缺 qty_exchanged 列时补上。"""
+        cols = [r["name"] for r in self.db.execute("PRAGMA table_info(batches)")]
+        if "qty_exchanged" not in cols:
+            self.db.execute(
+                "ALTER TABLE batches ADD COLUMN qty_exchanged "
+                "INTEGER NOT NULL DEFAULT 0")
 
     # ---------- 基础辅助 ----------
     def meta_get(self, key, default=None):
@@ -158,17 +195,35 @@ class Stall:
         return int(row["value"])
 
     def batch_remaining(self, batch_id):
+        """批次中仍在摊位的实物件数（含已留作交换尚未交付的）。"""
         row = self.db.execute(
-            "SELECT qty_in, qty_sold, qty_reclaimed FROM batches WHERE batch_id=?",
-            (batch_id,)).fetchone()
+            "SELECT qty_in, qty_sold, qty_reclaimed, qty_exchanged "
+            "FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
         if not row:
             return 0
-        return row["qty_in"] - row["qty_sold"] - row["qty_reclaimed"]
+        return (row["qty_in"] - row["qty_sold"] - row["qty_reclaimed"]
+                - row["qty_exchanged"])
+
+    def exchange_held_batch(self, batch_id):
+        """该批次已留作交换、尚未交付或释放的件数。"""
+        return self.db.execute(
+            "SELECT COUNT(*) c FROM exchange_holds WHERE batch_id=? "
+            "AND status IN ('held','won')", (batch_id,)).fetchone()["c"]
+
+    def exchange_held_product(self, product_id):
+        """该商品已留作交换、尚未交付或释放的件数。"""
+        return self.db.execute(
+            "SELECT COUNT(*) c FROM exchange_holds WHERE product_id=? "
+            "AND status IN ('held','won')", (product_id,)).fetchone()["c"]
+
+    def batch_reclaimable(self, batch_id):
+        """批次中可经原领回入口取出的件数：未交货部分减去已留作交换的件数。"""
+        return self.batch_remaining(batch_id) - self.exchange_held_batch(batch_id)
 
     def _batch_total(self, product_id):
         row = self.db.execute(
-            "SELECT COALESCE(SUM(qty_in-qty_sold-qty_reclaimed),0) s FROM batches "
-            "WHERE product_id=?", (product_id,)).fetchone()
+            "SELECT COALESCE(SUM(qty_in-qty_sold-qty_reclaimed-qty_exchanged),0) s "
+            "FROM batches WHERE product_id=?", (product_id,)).fetchone()
         return row["s"]
 
     def _ensure_batches(self, product_id):
@@ -202,7 +257,8 @@ class Stall:
                 left -= take
 
     def _consume_batches(self, product_id, qty, source_kind, order_id, event_id, ts):
-        """按入库先后（同序按批次号）消耗实物批次，返回本次消耗明细。"""
+        """按入库先后（同序按批次号）消耗实物批次中可用于普通销售的部分，
+        已留作交换的件数跳过不消耗，返回本次消耗明细。"""
         rows = self.db.execute(
             "SELECT * FROM batches WHERE product_id=? "
             "ORDER BY seq,batch_id", (product_id,)).fetchall()
@@ -211,7 +267,8 @@ class Stall:
         for b in rows:
             if left <= 0:
                 break
-            remain = b["qty_in"] - b["qty_sold"] - b["qty_reclaimed"]
+            remain = (b["qty_in"] - b["qty_sold"] - b["qty_reclaimed"]
+                      - b["qty_exchanged"] - self.exchange_held_batch(b["batch_id"]))
             if remain <= 0:
                 continue
             take = min(remain, left)
@@ -258,8 +315,8 @@ class Stall:
                          "qty_in": qty, "settle_unit": unit}
 
     def reclaim(self, p):
-        """寄售人领回指定批次尚未交货部分；不得取别人批次的货，且领回后实物
-        仍须足以兑现全部有效预留。"""
+        """寄售人领回指定批次尚未交货部分；不得取别人批次的货、不得取已留作
+        交换的件数，且领回后实物仍须足以兑现全部有效预留与在留交换件。"""
         with self.lock:
             bid = p["batch_id"]
             consignor = p["consignor_id"]
@@ -281,18 +338,21 @@ class Stall:
                 return 404, {"error": f"本摊无批次 {bid}"}
             if b["consignor_id"] != consignor:
                 return 403, {"error": "只能领回本人批次的货，不能取别人批次的货"}
-            remain = b["qty_in"] - b["qty_sold"] - b["qty_reclaimed"]
+            remain = self.batch_reclaimable(bid)
             if remain < qty:
-                return 409, {"error": f"该批次未交货部分仅 {remain} 件，不足以领回",
+                return 409, {"error": f"该批次可领回部分仅 {remain} 件"
+                                      f"（已留作交换的件数不可经领回取出），不足以领回",
                              "batch_id": bid, "remaining": remain}
             pid = b["product_id"]
             prod = self.db.execute("SELECT * FROM products WHERE product_id=?",
                                    (pid,)).fetchone()
             after_stock = prod["stock"] - qty
-            if after_stock < self.reserved_qty(pid):
-                return 409, {"error": "领回后实物不足以兑现该商品全部有效预留",
+            must_cover = self.reserved_qty(pid) + self.exchange_held_product(pid)
+            if after_stock < must_cover:
+                return 409, {"error": "领回后实物不足以兑现该商品全部有效预留与在留交换件",
                              "stock_after": after_stock,
-                             "reserved": self.reserved_qty(pid)}
+                             "reserved": self.reserved_qty(pid),
+                             "exchange_held": self.exchange_held_product(pid)}
             self.db.execute("UPDATE batches SET qty_reclaimed=qty_reclaimed+? WHERE batch_id=?",
                             (qty, bid))
             self.db.execute("UPDATE products SET stock=stock-? WHERE product_id=?",
@@ -303,30 +363,41 @@ class Stall:
                 (p.get("request_id", f"RC-{bid}-{now_iso()}"),
                  f"RC-{bid}-{self.next_seq('reclaim')}", bid, consignor, pid, qty, now_iso()))
             return 200, {"batch_id": bid, "product_id": pid, "consignor_id": consignor,
-                         "qty_reclaimed": qty, "batch_remaining": remain - qty,
-                         "stock": after_stock, "reserved": self.reserved_qty(pid)}
+                         "qty_reclaimed": qty,
+                         "batch_remaining": self.batch_remaining(bid),
+                         "batch_reclaimable": self.batch_reclaimable(bid),
+                         "stock": after_stock, "reserved": self.reserved_qty(pid),
+                         "exchange_held": self.exchange_held_product(pid)}
 
     def consignment_summary(self):
-        """按寄售人汇总各批入库/已售/领回/尚存与已知应付货款。"""
+        """按寄售人汇总各批入库/已售/领回/交换交付/尚存与已知应付货款。"""
         out = {}
         for b in self.db.execute(
                 "SELECT * FROM batches ORDER BY product_id,seq,batch_id").fetchall():
-            remain = b["qty_in"] - b["qty_sold"] - b["qty_reclaimed"]
+            remain = (b["qty_in"] - b["qty_sold"] - b["qty_reclaimed"]
+                      - b["qty_exchanged"])
+            held = self.exchange_held_batch(b["batch_id"])
             payable = b["qty_sold"] * b["settle_unit"]
             c = out.setdefault(b["consignor_id"], {
                 "consignor_id": b["consignor_id"], "qty_in": 0, "qty_sold": 0,
-                "qty_reclaimed": 0, "qty_remaining": 0, "payable_known": 0,
+                "qty_reclaimed": 0, "qty_exchanged": 0, "qty_remaining": 0,
+                "qty_exchange_held": 0, "payable_known": 0,
                 "batches": []})
             c["qty_in"] += b["qty_in"]
             c["qty_sold"] += b["qty_sold"]
             c["qty_reclaimed"] += b["qty_reclaimed"]
+            c["qty_exchanged"] += b["qty_exchanged"]
             c["qty_remaining"] += remain
+            c["qty_exchange_held"] += held
             c["payable_known"] += payable
             c["batches"].append({
                 "batch_id": b["batch_id"], "product_id": b["product_id"],
                 "qty_in": b["qty_in"], "qty_sold": b["qty_sold"],
-                                "qty_reclaimed": b["qty_reclaimed"], "qty_remaining": remain,
-                                "settle_unit": b["settle_unit"], "payable": payable,
+                "qty_reclaimed": b["qty_reclaimed"],
+                "qty_exchanged": b["qty_exchanged"],
+                "qty_remaining": remain,
+                "qty_exchange_held": held,
+                "settle_unit": b["settle_unit"], "payable": payable,
                 "created_at": b["created_at"]})
         return 200, {"stall_id": self.meta_get("stall_id"),
                      "consignors": [out[k] for k in sorted(out) if k != "STALL"],
@@ -350,6 +421,7 @@ class Stall:
                 self.meta_set("stall_id", p["stall_id"])
                 self.meta_set("counter_url", p.get("counter_url", ""))
                 self.meta_set("accounting_url", p.get("accounting_url", ""))
+                self.meta_set("exchange_url", p.get("exchange_url", ""))
                 if p.get("base_url"):
                     self.meta_set("base_url", p["base_url"])
             else:
@@ -357,6 +429,8 @@ class Stall:
                     self.meta_set("counter_url", p["counter_url"])
                 if p.get("accounting_url"):
                     self.meta_set("accounting_url", p["accounting_url"])
+                if p.get("exchange_url"):
+                    self.meta_set("exchange_url", p["exchange_url"])
                 if p.get("base_url"):
                     self.meta_set("base_url", p["base_url"])
             base = self.meta_get("base_url")
@@ -411,9 +485,11 @@ class Stall:
         out = []
         for r in self.db.execute("SELECT * FROM products ORDER BY product_id").fetchall():
             reserved = self.reserved_qty(r["product_id"])
+            held = self.exchange_held_product(r["product_id"])
             d = dict(r)
             d["reserved"] = reserved
-            d["available"] = r["stock"] - reserved
+            d["exchange_held"] = held
+            d["available"] = r["stock"] - reserved - held
             out.append(d)
         return out
 
@@ -465,10 +541,13 @@ class Stall:
                 if prod["price"] != price:
                     return 409, {"error": f"商品 {pid} 单价已变化，需按当前单价重新下单",
                                  "order_id": order_id}
-                if prod["stock"] - self.reserved_qty(pid) < qty:
-                    return 409, {"error": f"商品 {pid} 可售库存不足",
+                sellable = (prod["stock"] - self.reserved_qty(pid)
+                            - self.exchange_held_product(pid))
+                if sellable < qty:
+                    return 409, {"error": f"商品 {pid} 可售库存不足"
+                                          f"（已留作交换的件数不能另发）",
                                  "order_id": order_id, "product_id": pid,
-                                 "available": prod["stock"] - self.reserved_qty(pid),
+                                 "available": sellable,
                                  "requested": qty}
             ts = now_iso()
             for pid, (qty, price) in want.items():
@@ -656,11 +735,14 @@ class Stall:
                 "SELECT * FROM products WHERE product_id=?", (pid,)).fetchone()
             if not prod:
                 return 404, {"error": f"无商品 {pid}"}
-            available = prod["stock"] - self.reserved_qty(pid)
+            available = (prod["stock"] - self.reserved_qty(pid)
+                         - self.exchange_held_product(pid))
             if available < qty:
-                return 409, {"error": "可售库存不足（已预留商品不能另发）",
+                return 409, {"error": "可售库存不足（已预留/已留作交换的商品不能另发）",
                              "product_id": pid, "available": available,
-                             "reserved": self.reserved_qty(pid), "requested": qty}
+                             "reserved": self.reserved_qty(pid),
+                             "exchange_held": self.exchange_held_product(pid),
+                             "requested": qty}
             self._ensure_batches(pid)
             self.db.execute("UPDATE products SET stock=stock-? WHERE product_id=?",
                             (qty, pid))
@@ -684,11 +766,224 @@ class Stall:
                         "remaining_available": available - qty,
                         "event_id": event_id, "parts": parts}
 
+    # ---------- 寄售物品交换：报名留件 / 成交 / 凭据交付 ----------
+    def _hold_view(self, h):
+        return {"hold_id": h["hold_id"], "round_id": h["round_id"],
+                "batch_id": h["batch_id"], "product_id": h["product_id"],
+                "resident_id": h["resident_id"], "recipient_id": h["recipient_id"],
+                "group_id": h["group_id"], "status": h["status"],
+                "created_at": h["created_at"], "updated_at": h["updated_at"]}
+
+    def _get_hold(self, hold_id):
+        return self.db.execute("SELECT * FROM exchange_holds WHERE hold_id=?",
+                               (hold_id,)).fetchone()
+
+    def exchange_hold(self, p):
+        """撮合服务按报名号留住批次中的一件实物。同号同内容重试幂等；
+        前提是普通库存仍足以兑现已有预留与在留交换件。"""
+        with self.lock:
+            hold_id = p["hold_id"]
+            prev = self._get_hold(hold_id)
+            if prev:
+                if (prev["round_id"] != p["round_id"] or prev["batch_id"] != p["batch_id"]
+                        or prev["resident_id"] != p["resident_id"]):
+                    return 409, {"error": "同号报名内容与本摊记录不一致，拒绝",
+                                 "hold_id": hold_id}
+                return 200, {**self._hold_view(prev), "idempotent": True}
+            b = self.db.execute("SELECT * FROM batches WHERE batch_id=?",
+                                (p["batch_id"],)).fetchone()
+            if not b:
+                return 404, {"error": f"本摊无批次 {p['batch_id']}", "hold_id": hold_id}
+            if b["consignor_id"] != p["resident_id"]:
+                return 403, {"error": "只能报名本人寄售批次中的物品，不能拿别人批次的货",
+                             "hold_id": hold_id}
+            if self.batch_reclaimable(p["batch_id"]) < 1:
+                return 409, {"error": "该批次未交货且未留交换的件数不足，报名不成立",
+                             "hold_id": hold_id,
+                             "batch_reclaimable": self.batch_reclaimable(p["batch_id"])}
+            pid = b["product_id"]
+            prod = self.db.execute("SELECT * FROM products WHERE product_id=?",
+                                   (pid,)).fetchone()
+            cover_after = (prod["stock"] - self.exchange_held_product(pid) - 1
+                           - self.reserved_qty(pid))
+            if cover_after < 0:
+                return 409, {"error": "留住该件后普通库存不足以兑现已有预留，报名不成立",
+                             "hold_id": hold_id, "product_id": pid,
+                             "reserved": self.reserved_qty(pid)}
+            ts = now_iso()
+            self.db.execute(
+                "INSERT INTO exchange_holds(hold_id,round_id,batch_id,product_id,"
+                "resident_id,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?, 'held', ?,?)",
+                (hold_id, p["round_id"], p["batch_id"], pid, p["resident_id"], ts, ts))
+            return 200, self._hold_view(self._get_hold(hold_id))
+
+    def exchange_release(self, hold_id):
+        """释放留件（撤回/落选/退出/未用备选）：仅 held 可释放；已成交或已交付
+        的实物不能经此释放。重复释放幂等。"""
+        with self.lock:
+            prev = self._get_hold(hold_id)
+            if not prev:
+                return 404, {"error": f"本摊查无报名号 {hold_id}"}
+            if prev["status"] == "released":
+                return 200, {**self._hold_view(prev), "idempotent": True}
+            if prev["status"] in ("won", "delivered"):
+                return 409, {"error": "该件已成交待领/已交付，不能按落选释放",
+                             "hold_id": hold_id, "status": prev["status"]}
+            self.db.execute(
+                "UPDATE exchange_holds SET status='released',updated_at=? WHERE hold_id=?",
+                (now_iso(), hold_id))
+            return 200, self._hold_view(self._get_hold(hold_id))
+
+    def exchange_won(self, hold_id, p):
+        """撮合服务通知成交并固定领取人。同内容重试幂等；已释放/已交付或
+        内容不一致一律拒绝（旧安排不能领走已释放或另行配给的实物）。"""
+        with self.lock:
+            prev = self._get_hold(hold_id)
+            if not prev:
+                return 404, {"error": f"本摊查无报名号 {hold_id}"}
+            content = (p["round_id"], p["group_id"], p["recipient_id"])
+            same = (prev["round_id"], prev["group_id"], prev["recipient_id"]) == content
+            if prev["status"] == "released":
+                return 409, {"error": "该报名实物已释放回普通寄售库存，旧安排不能领走",
+                             "hold_id": hold_id}
+            if prev["status"] == "delivered":
+                if same:
+                    return 200, {**self._hold_view(prev), "idempotent": True}
+                return 409, {"error": "该件已按其他安排交付，不能重复配给",
+                             "hold_id": hold_id}
+            if prev["status"] == "won":
+                if same:
+                    return 200, {**self._hold_view(prev), "idempotent": True}
+                return 409, {"error": "该件已固定给其他领取人/安排，不能另行配给",
+                             "hold_id": hold_id}
+            self.db.execute(
+                "UPDATE exchange_holds SET status='won',recipient_id=?,group_id=?,"
+                "updated_at=? WHERE hold_id=?",
+                (p["recipient_id"], p["group_id"], now_iso(), hold_id))
+            return 200, self._hold_view(self._get_hold(hold_id))
+
+    def exchange_deliver(self, p):
+        """居民持撮合服务签发的 HMAC 领取凭据到原摊位领取成交物品。
+        本地验签即可交付（撮合服务断网也能领）；每件只发给指定居民一次；
+        重复领取幂等返回原结果。交付只计 qty_exchanged，不产生寄售应付。"""
+        with self.lock:
+            entry_id = p["entry_id"]
+            hold = self._get_hold(entry_id)
+            if not hold:
+                return 404, {"error": f"本摊查无报名号 {entry_id}"}
+            fields = {"round_id": p["round_id"], "group_id": p["group_id"],
+                      "entry_id": entry_id, "recipient_id": p["recipient_id"],
+                      "stall_id": p["stall_id"], "batch_id": p["batch_id"],
+                      "product_id": p["product_id"]}
+            if not verify_token(fields, p.get("token", "")):
+                return 403, {"error": "领取凭据签名核验失败，拒发", "entry_id": entry_id}
+            if fields["stall_id"] != self.meta_get("stall_id"):
+                return 409, {"error": "该凭据不是开给本摊位的", "entry_id": entry_id}
+            if (hold["batch_id"] != fields["batch_id"]
+                    or hold["product_id"] != fields["product_id"]):
+                return 409, {"error": "凭据批次/商品与本摊留件记录不符，拒发",
+                             "entry_id": entry_id}
+            if hold["status"] == "released":
+                return 409, {"error": "该报名实物已释放回普通寄售库存，旧安排不能领走",
+                             "entry_id": entry_id}
+            if hold["status"] == "delivered":
+                if (hold["recipient_id"] == fields["recipient_id"]
+                        and hold["group_id"] == fields["group_id"]):
+                    ev = self.db.execute(
+                        "SELECT * FROM exchange_deliveries WHERE hold_id=?",
+                        (entry_id,)).fetchone()
+                    return 200, {"entry_id": entry_id, "status": "delivered",
+                                 "idempotent": True,
+                                 "note": "重复领取请求，幂等返回，未重复出货",
+                                 "event_id": ev["event_id"] if ev else None,
+                                 "recipient_id": hold["recipient_id"]}
+                return 409, {"error": "该件已按凭据交付，不能重复发给他人",
+                             "entry_id": entry_id}
+            if hold["status"] == "won" and (
+                    hold["recipient_id"] != fields["recipient_id"]
+                    or hold["group_id"] != fields["group_id"]):
+                return 409, {"error": "该实物已另行配给其他领取人/安排，旧凭据不能领走",
+                             "entry_id": entry_id}
+            ts = now_iso()
+            event_id = f"XD-{self.meta_get('stall_id')}-{entry_id}"
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.db.execute(
+                    "SELECT stock FROM products WHERE product_id=?",
+                    (hold["product_id"],)).fetchone()["stock"]
+                if cur < 1:
+                    raise RuntimeError(f"实物库存不足：{hold['product_id']}")
+                self.db.execute(
+                    "UPDATE products SET stock=stock-1 WHERE product_id=?",
+                    (hold["product_id"],))
+                self.db.execute(
+                    "UPDATE batches SET qty_exchanged=qty_exchanged+1 WHERE batch_id=?",
+                    (hold["batch_id"],))
+                self.db.execute(
+                    "UPDATE exchange_holds SET status='delivered',recipient_id=?,"
+                    "group_id=?,updated_at=? WHERE hold_id=?",
+                    (fields["recipient_id"], fields["group_id"], ts, entry_id))
+                self.db.execute(
+                    "INSERT INTO batch_consumptions(batch_id,product_id,qty,source_kind,"
+                    "order_id,event_id,created_at) VALUES(?,?,1, 'exchange',?,?,?)",
+                    (hold["batch_id"], hold["product_id"], fields["group_id"],
+                     event_id, ts))
+                self.db.execute(
+                    "INSERT INTO exchange_deliveries(event_id,hold_id,recipient_id,"
+                    "detail_json,created_at) VALUES(?,?,?,?,?)",
+                    (event_id, entry_id, fields["recipient_id"],
+                     json.dumps({"round_id": fields["round_id"],
+                                 "group_id": fields["group_id"],
+                                 "batch_id": hold["batch_id"],
+                                 "product_id": hold["product_id"]},
+                                ensure_ascii=False), ts))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+            # 交付回报先入本地 outbox：撮合服务断网/重启也不丢，恢复后补报。
+            self.enqueue("exchange_delivery_report", {
+                "event_id": event_id, "entry_id": entry_id,
+                "round_id": fields["round_id"], "group_id": fields["group_id"],
+                "recipient_id": fields["recipient_id"],
+                "stall_id": self.meta_get("stall_id"),
+                "batch_id": hold["batch_id"], "product_id": hold["product_id"],
+                "delivered_at": ts})
+            self.flush_outbox()
+            return 200, {"entry_id": entry_id, "status": "delivered",
+                         "event_id": event_id,
+                         "recipient_id": fields["recipient_id"],
+                         "product_id": hold["product_id"],
+                         "batch_id": hold["batch_id"],
+                         "stock": self.db.execute(
+                             "SELECT stock FROM products WHERE product_id=?",
+                             (hold["product_id"],)).fetchone()["stock"]}
+
+    def exchange_holds_list(self):
+        rows = self.db.execute(
+            "SELECT * FROM exchange_holds ORDER BY hold_id").fetchall()
+        return 200, {"stall_id": self.meta_get("stall_id"),
+                     "holds": [self._hold_view(r) for r in rows]}
+
+    def exchange_hold_get(self, hold_id):
+        h = self._get_hold(hold_id)
+        if not h:
+            return 404, {"error": f"本摊查无报名号 {hold_id}"}
+        return 200, self._hold_view(h)
+
+    def exchange_deliveries_list(self):
+        rows = self.db.execute(
+            "SELECT * FROM exchange_deliveries ORDER BY event_id").fetchall()
+        return 200, {"stall_id": self.meta_get("stall_id"),
+                     "deliveries": [dict(r) for r in rows]}
+
     # ---------- outbox：向柜台补报提货，向会计补报寄售出货 ----------
     def flush_outbox(self):
         counter = self.meta_get("counter_url")
         acct = self.meta_get("accounting_url")
-        if not counter and not acct:
+        exchange = self.meta_get("exchange_url")
+        if not counter and not acct and not exchange:
             return False
         ok_all = True
         for row in self.db.execute(
@@ -698,6 +993,8 @@ class Stall:
                 target, path = acct, "/reports/consign_sales"
             elif row["event_type"] == "stall_register":
                 target, path = acct, "/stalls/register"
+            elif row["event_type"] == "exchange_delivery_report":
+                target, path = exchange, "/reports/exchange_delivery"
             else:
                 target, path = counter, "/reports/collections"
             if not target:
@@ -736,9 +1033,12 @@ class Stall:
         return {"stall_id": self.meta_get("stall_id"),
                 "counter_url": self.meta_get("counter_url"),
                 "accounting_url": self.meta_get("accounting_url"),
+                "exchange_url": self.meta_get("exchange_url"),
                 "products": self.products_payload(),
                 "batches": [dict(r) for r in self.db.execute(
                     "SELECT * FROM batches ORDER BY product_id,seq,batch_id").fetchall()],
+                "exchange_holds": [self._hold_view(r) for r in self.db.execute(
+                    "SELECT * FROM exchange_holds ORDER BY hold_id").fetchall()],
                 "consignors": self.consignment_summary()[1]["consignors"],
                 "outbox_pending": pending}
 
@@ -799,6 +1099,19 @@ class Handler(BaseHTTPRequestHandler):
                 with s.lock:
                     st, body = s.sale_reports_pending()
                 self._send(st, body)
+            elif self.path == "/exchange/holds":
+                with s.lock:
+                    st, body = s.exchange_holds_list()
+                self._send(st, body)
+            elif self.path.startswith("/exchange/holds/"):
+                hid = self.path.rsplit("/", 1)[1]
+                with s.lock:
+                    st, body = s.exchange_hold_get(hid)
+                self._send(st, body)
+            elif self.path == "/exchange/deliveries":
+                with s.lock:
+                    st, body = s.exchange_deliveries_list()
+                self._send(st, body)
             else:
                 self._send(404, {"error": "unknown path"})
         except Exception as e:  # noqa: BLE001
@@ -832,6 +1145,15 @@ class Handler(BaseHTTPRequestHandler):
                     st, body = s.consign(p)
                 elif path == "/admin/reclaim":
                     st, body = s.reclaim(p)
+                elif path == "/exchange/holds":
+                    st, body = s.exchange_hold(p)
+                elif (path.startswith("/exchange/holds/")
+                      and path.endswith("/release")):
+                    st, body = s.exchange_release(path.split("/")[3])
+                elif path.startswith("/exchange/holds/") and path.endswith("/won"):
+                    st, body = s.exchange_won(path.split("/")[3], p)
+                elif path == "/exchange/deliver":
+                    st, body = s.exchange_deliver(p)
                 elif path == "/sync/flush":
                     st, body = s.sync_flush(p)
                 else:
